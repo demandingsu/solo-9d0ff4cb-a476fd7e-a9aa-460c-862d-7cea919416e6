@@ -80,6 +80,29 @@ CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
     next INTEGER NOT NULL
 );
+
+-- 单次领阅链接（片方领取两份评语原文用）。
+-- token 为随机不可猜令牌，出现在领取路径中；一条链接只认第一个成功领取的
+-- 客户端领取编号 claim_id。首次领取时把回包（片名 + 两份评语原文）快照进
+-- response_json：回包丢失后凭原 claim_id 重试永远返回首次内容；
+-- 重置演示只把 status='issued' 的未领链接作废，'claimed' 行与快照保留
+-- （见 seed.reset_to_demo），因此领过的链接在重置/重启后仍可幂等重试。
+-- 注意：film_id 刻意不加外键——重置会删片并按同号重新播种，而已领链接
+-- 及其快照必须跨重置存活。
+CREATE TABLE IF NOT EXISTS review_links (
+    token         TEXT PRIMARY KEY,
+    film_id       TEXT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('issued','claimed','revoked')),
+    claim_id      TEXT,
+    response_json TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    claimed_at    TEXT,
+    revoked_at    TEXT,
+    revoke_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ix_review_links_film   ON review_links(film_id);
+CREATE INDEX IF NOT EXISTS ix_review_links_status ON review_links(status);
 """
 
 

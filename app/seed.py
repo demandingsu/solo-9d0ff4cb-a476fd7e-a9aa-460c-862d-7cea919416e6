@@ -123,7 +123,22 @@ def seed_demo(conn: sqlite3.Connection) -> None:
 
 
 def reset_to_demo(conn: sqlite3.Connection) -> None:
-    """清空全部业务数据并重新播种（在调用方事务内执行）。"""
+    """清空全部业务数据并重新播种（在调用方事务内执行）。
+
+    领阅链接表 ``review_links`` 不在清空范围内，而是按状态区别处理：
+
+    - 尚未领取（``issued``）的旧链接一律作废（``revoked``，原因 demo_reset），
+      重置后再拿它领取会得到 410；
+    - 已领取（``claimed``）的链接及其首次回包快照原样保留，片方凭原领取编号
+      重试仍能拿到重置前首次领取的两份评语（见 main.py 的领取接口）。
+
+    本函数与调用方的写事务同生共死：若其后的步骤或提交失败，整个重置回滚，
+    链接状态照旧。
+    """
+    conn.execute(
+        "UPDATE review_links SET status='revoked', revoked_at=datetime('now'), "
+        "revoke_reason='demo_reset' WHERE status='issued'"
+    )
     conn.execute("DELETE FROM assignments")
     conn.execute("DELETE FROM reassignments")
     conn.execute("DELETE FROM judge_films")

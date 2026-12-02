@@ -172,3 +172,156 @@ scripts/
 5. 演示数据是刻意构造的“紧容量 + 片目冲突”算例（最优需撤 1 条在任任务），用于展示优化目标；
    管理接口支持任意自定义数据与不可行场景，测试中已覆盖。
 6. 工作区改动未创建 git 提交（按约定仅在用户要求时提交）；当前分支 `main`，工作树新增上述文件。
+
+---
+
+# 增补（2026-12-02，v1.1.0）：单次领阅链接
+
+## 7. 需求与实现
+
+需求：两片评语都收齐后（评委退出前交的也算），秘书按片号签发**单次领阅链接**；
+片方凭链接 + 客户端生成的领取编号领取，回包**只给片名和两份评语原文**；
+链接只认第一个成功领取的编号；回包丢失凭原编号重试仍得首次内容；
+重置演示作废未领旧链接、已领的凭原编号仍可重试；重启后亦然；
+领取与重置碰撞时只可能出现「领到重置前评语且能重试」或「领不到」；重置失败链接状态照旧。
+
+实现（纯标准库 `secrets/json/sqlite3` + 既有 FastAPI/Pydantic，无新依赖）：
+
+1. **新表 `review_links`**（`app/db.py` SCHEMA，`CREATE TABLE IF NOT EXISTS`，
+   旧库重启自动补表）：`token` 主键（`rl_` + `secrets.token_urlsafe(20)`）、
+   `film_id`（刻意软引用、不加外键，以跨重置存活）、
+   `status ∈ issued/claimed/revoked`、`claim_id`（首个成功编号）、
+   `response_json`（首次回包快照）、时间戳与 `revoke_reason`。
+2. **签发** `POST /api/review-links`（body `{"film_id"}`）与嵌套别名
+   `POST /api/films/{film_id}/review-links`：在 `BEGIN IMMEDIATE` 事务内校验片存在、
+   该片 `status='submitted'` 且评语非空的指派恰有两条（按指派号升序取原文；
+   种子中 J6 退出前交的 `A-0001/A-0003` 自然计入），不足 → `409 reviews_not_complete`，
+   片不存在 → `404`；201 返回 token、`status`、`claim_path/claim_url` 等秘书视图。
+   另加 `GET /api/review-links` 与 `GET /api/review-links/{token}` 秘书查询；
+   `/api/state` 快照新增 `review_links`。
+3. **领取** `POST /api/review-links/{token}/claim`（body `{"claim_id": "..."}`，
+   兼容 `claim_number/claim_no/claimId/receipt_id/...` 别名与 `?claim_id=` 查询参数；
+   另注册 `/api/review-links/{token}/claims`、`/api/links/{token}/claim` 兼容路径）。
+   全部裁决在一个 `immediate_tx()` 写事务内：
+   - 令牌未知 → `404 review_link_not_found`；
+   - `revoked` → `410 review_link_revoked`；
+   - `claimed` 且 `claim_id` 相同 → 直接重放 `response_json` 快照（幂等）；
+   - `claimed` 且编号不同 → `409 review_link_already_claimed`；
+   - `issued` → 读片名 + 两份原文，构造**仅含** `{"film_title","review_texts"}` 的回包，
+     快照入库并用条件更新 `... SET status='claimed', claim_id=?, response_json=?
+     WHERE token=? AND status='issued'` 核对 `rowcount=1` 完成 first-wins 绑定，
+     返回 `ClaimOut`（response_model 强制两字段、`review_texts` 恰 2 条）。
+4. **重置语义**（`app/seed.py: reset_to_demo`，与重播同一事务）：
+   先 `UPDATE review_links SET status='revoked', revoke_reason='demo_reset'
+   WHERE status='issued'`——未领链接作废；`claimed` 行与快照不动。
+   重置中任何异常 → `immediate_tx` 整体 ROLLBACK，链接状态照旧
+   （已用 monkeypatch 在真实事务链路上注入「重置语句执行后抛错」验证）。
+5. **竞态线性化**：领取与重置/并发领取都走 `BEGIN IMMEDIATE`，SQLite 写锁串行化：
+   领取先提交则快照跨重置保留、可重试；重置先提交则链接已 revoked、领取 410。
+   重启持久性由 SQLite 文件 + 命名卷保证，新表随 SCHEMA 幂等创建。
+6. 文档与演示：`README.md` 增补功能说明、/docs curl 脚本、API 表、数据模型、
+   竞态小节与设计取舍；首页 `/` 演示顺序加入领阅链接步骤；FastAPI title/version→1.1.0。
+   `docker-compose.yml`/`Dockerfile`/`requirements.txt` **无需改动**
+   （新代码只依赖标准库与既有钉版栈，`COPY app ./app` 自动带上）。
+
+## 8. 自动化测试：336 个用例全部通过
+
+命令（为本沙箱新建的用户态依赖环境 `/tmp/pyhome`，钉版依赖与 requirements 一致）：
+
+```bash
+HOME=/tmp/pyhome PYTHONPATH=/workspace python -m pytest tests/ -q
+# 336 passed, 3 warnings in ~22s
+```
+
+- 原有 **323** 个用例（solver 对拍、API、交错竞态）**零回归**；
+- 新增 `tests/test_review_links.py` **13** 个用例，单独连跑 3 轮均 `13 passed`：
+  签发门槛（F01/F02 仅 1 条→409、F03 0 条、未知片 404、坏片号 422）、
+  链接元数据与嵌套路由/列表/单查/快照、领取回包字段恰好两个且顺序正确
+  （含 J6 种子评语）、字段/路径别名与 query 编号、缺编号 400、未知令牌 404、
+  同编号三次重试逐字一致、异编号 409 且胜者可重试、
+  **重置后未领→410/已领→原编号返回重置前快照**（并白盒确认现库 A-0004 评语已清空、
+  快照仍在）、**重置中途失败整体回滚链接仍可领**、`ALLOW_RESET=0`→403 链接可用、
+  对同一 DB 重跑 `init_db` 模拟重启后行与快照可读、
+  以及两个真实 uvicorn 线程服务器竞态用例：
+  - `test_two_claim_numbers_compete_for_one_link_live`：屏障后两编号并发争领，
+    断言恰一个 200（回包最小且含专用评语）一个 409，胜者重试一致、败者重试仍 409；
+  - `test_claim_vs_reset_race_rounds_live`：**30 轮**屏障并发「领取×重置」，
+    逐轮断言只可能是两种合法结局之一（200+同快照重试 / 410+重试仍 410），重置均 200。
+
+原端到端脚本复跑：`python scripts/live_interleave_check.py` → **通过 23/23**。
+
+## 9. 指定两项实测（真实 uvicorn 子进程 + 真实 HTTP）
+
+新脚本 `scripts/live_link_check.py`（与 Dockerfile 相同的
+`python -m uvicorn app.main:app --host 127.0.0.1 --port <随机>` 子进程，
+临时 SQLite 文件；可用 `LINK_RACE_ROUNDS` 调轮数）。
+
+```bash
+HOME=/tmp/pyhome python3 scripts/live_link_check.py
+# SCRIPT_EXIT=0   通过 94/94
+```
+
+关键实测输出（日志 `/tmp/link-live.log`）：
+
+- **Phase 0 /docs**：`GET /docs` → 200 含 Swagger；`/openapi.json` 注册全部 6 个
+  link 路径（规范 + 别名）。
+- **Phase 1 契约**：未齐两份 → 409 `reviews_not_complete count=1`；签发 201 带
+  `rl_` 令牌与 `claim_url`；首次领取 200，回包键恰为 `['film_title','review_texts']`，
+  内容为 `["影像克制而有力量……（J6 退出前 A-0001 原文）", "链接实测：F01 第二位评委……"]`；
+  同编号重试 `same=True`；复数路径+`claim_number` 别名、`?claim_id=`、
+  `/api/links`+`receipt_id` 均 200；缺编号 400；未知令牌 404。
+- **Phase 2 两个编号争领（题目指定实测一）**：两线程同一屏障后并发 POST 同链接，
+  耗时约 0.10s，首轮观测 `competitor-A-... -> 200，competitor-B-... -> 409`；
+  胜者回包仅两字段且含专用标记评语，败者错误码 `review_link_already_claimed`；
+  胜者原编号重试内容逐字一致，败者原编号重试仍 409。
+  100 轮压力复跑（`/tmp/link-live-100.log`，**134/134**）中争领结果反转：
+  `competitor-A -> 409，competitor-B -> 200`，证明先成功的编号是随机调度赢家、
+  裁决本身与编号无关。
+- **Phase 3 领取碰上重置（题目指定实测二）**：60 轮「屏障后领取线程 × 重置线程」
+  真实并发，**两类结局都被实际打到**：
+  `领取先提交（领到重置前评语且原编号可重试同一快照）16 轮；
+   重置先提交（领取 410 且重试仍 410）44 轮；共 60 轮`，94 项断言全过。
+  100 轮压力复跑分布为 **35 / 65**，134/134 全过；每轮都校验了
+  「200 则重试 body 与首次完全相等且含本轮专用标记」或「410 则错误码与重试一致」。
+- **Phase 4 确定性顺序补证**：先领后重置 → 重置 200 后原编号重试仍返回重置前
+  专用评语快照，而现库 `A-0002` 已回到 `pending/review_text=None`；
+  先重置后领未领链接 → 410 `review_link_revoked/revoke_reason=demo_reset`。
+- **Phase 5 重启**：杀掉 uvicorn 子进程并用**同一数据库文件、同一端口**重启，
+  已领链接原编号重试 → 200 且与首次一致；重置作废链接重启后仍 410；
+  重启后为 F03 新交两条评语并签发/领取新链接 → 200《山那边》两份评语
+  （验证 `CREATE TABLE IF NOT EXISTS` 对既有库的兼容）。
+- **Phase 6 重置失败路径**：另起 `ALLOW_RESET=0` 子进程，`POST /api/admin/reset`
+  → 403 `reset_disabled`；随后签发并领取链接 → 200，链接状态 `claimed` 不受影响
+  （事务内失败回滚由 pytest 的 monkeypatch 用例覆盖）。
+- **8000 端口 Docker-CMD 等价冒烟**（`FESTIVAL_DB=/tmp/smoke8000/festival.db`，
+  `uvicorn app.main:app --host 0.0.0.0 --port 8000`，与 Dockerfile CMD 同形）：
+  `/docs` 200、OpenAPI 含 link 路径；完整 curl 风格流程
+  交 A-0002→签发→领取→同编号重试 identical=True→异编号 409→重置→胜者重试
+  snapshot preserved=True→F02 未齐签发 409→交齐签发→重置→未领链接 410，全部符合预期。
+
+## 10. Docker Compose 核对与未完成项
+
+- 本沙箱仍**没有 docker/podman 二进制、没有 `/var/run/docker.sock`、
+  `unshare -Ur` 返回 Operation not permitted**（用户命名空间被禁，无法 rootless 容器），
+  因此无法在此实际执行 `docker compose up --build`；这是环境限制而非交付缺口。
+  已完成的等价核对：`docker-compose.yml` 经 PyYAML 解析通过
+  （服务 `festival-api`、`8000:8000`、命名卷 `festival-judge-data:/data`、
+  `FESTIVAL_DB=/data/festival.db`、`ALLOW_RESET=1` 均正确）；
+  `Dockerfile` 仍为 `python:3.11-slim-bookworm` + 钉版依赖 + HEALTHCHECK +
+  与实测相同的 uvicorn CMD；依赖清单未变，新代码无第三方新增。
+  在有 Docker 的机器上 `docker compose up --build` 后打开 `http://localhost:8000/docs`，
+  可见新的 `review-links` 标签组与本报告第 3 节的演示步骤。
+- 依赖环境说明：本会话沙箱系统 Python 3.11.2 无 pip/venv/ensurepip，
+  已用 `get-pip.py` 引导到 `HOME=/tmp/pyhome` 用户站点并安装
+  fastapi 0.115.6 / uvicorn[standard] 0.34.0 / pydantic 2.10.4 /
+  pytest 8.3.4 / httpx 0.28.1（与 requirements 钉版一致），全部测试与实测均在此环境完成。
+- 未做/限制：
+  1. 未在真实 Docker 守护进程中跑 Compose（如上）；
+  2. 领阅链接为「持链即领」的不透明凭证，题目未要求过期时间、吊销列表或鉴权，
+     故未加 TTL/管理吊销接口；生产部署建议加网关鉴权与链接过期策略；
+  3. 为对接不确定性，领取接口额外接受若干路径/字段别名，规范契约以 README 第 4 节为准；
+  4. 未创建 git 提交（按约定仅在用户要求时提交）；工作区沿用会话开始时的索引状态
+     （基线文件在索引中为 staged deletion、工作树为完整文件），所有改动都在工作树中；
+  5. 竞态轮次中两类结局的比例受调度影响（60 轮为 16:44，100 轮为 35:65，
+     争领赢家编号也会互换），但「每轮结局必属两种合法情形」由 94/134 项断言与
+     pytest 30 轮用例反复保证。
