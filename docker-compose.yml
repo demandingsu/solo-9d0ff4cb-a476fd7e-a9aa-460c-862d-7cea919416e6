@@ -1,0 +1,23 @@
+services:
+  festival-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: festival-judge-reassignment:1.0.0
+    container_name: festival-judge-reassignment
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内 SQLite 数据库路径（落在命名卷 festival-data 上，重启不丢）
+      FESTIVAL_DB: /data/festival.db
+      SEED_DEMO: "1"        # 首次启动自动播种 8 片 / 6 评委演示数据
+      ALLOW_RESET: "1"      # 允许 POST /api/admin/reset 恢复演示数据
+      FESTIVAL_HOST: "0.0.0.0"
+      FESTIVAL_PORT: "8000"
+    volumes:
+      - festival-data:/data
+    restart: unless-stopped
+
+volumes:
+  festival-data:
+    name: festival-judge-data
